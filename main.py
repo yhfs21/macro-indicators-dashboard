@@ -1,86 +1,130 @@
 import streamlit as st
-import os
-import requests
 import pandas as pd
 from dotenv import load_dotenv
+from services.api_client import fetch_indicator_data
+from services.analyzer import analyze_indicator
+from utils.constants import INDICATORS
 
+# Init
 load_dotenv()
+st.set_page_config(page_title="景気指標チェックダッシュボード", layout="wide")
 
-st.title("完全失業率 推移")
-
-@st.cache_data
-def fetch_data():
-    # e-Stat APIの失業率データ（労働力調査）
-    API_KEY = os.getenv("E_STAT_API_KEY")
-    if not API_KEY:
-        st.error("APIキーが設定されていません。.envファイルを確認してください。")
-        return pd.DataFrame()
-
-    URL = "https://api.e-stat.go.jp/rest/3.0/app/json/getStatsData"
-    # 完全失業率（全国、男女計）を指定する統計表ID
-    params = {
-        "appId": API_KEY,
-        "statsDataId": "0003005865",
-        "metaGetFlg": "Y",
-        "cntGetFlg": "N",
-        "explanationGetFlg": "Y",
-        "annotationGetFlg": "Y",
-        "sectionHeaderFlg": "1",
-        "replaceSpChars": "0"
+# Styles
+st.markdown("""
+<style>
+    .metric-container {
+        padding: 10px;
+        border-radius: 5px;
+        background-color: #f0f2f6;
+        margin-bottom: 10px;
     }
+    .metric-label {
+        font-size: 0.8rem;
+        color: #555;
+    }
+    .metric-value {
+        font-size: 1.5rem;
+        font-weight: bold;
+    }
+    .metric-comment {
+        font-size: 1.0rem;
+        color: #333;
+        margin-top: 5px;
+    }
+</style>
+""", unsafe_allow_html=True)
 
-    response = requests.get(URL, params=params)
-    if response.status_code != 200:
-        st.error(f"データの取得に失敗しました: {response.status_code}")
-        return pd.DataFrame()
+# Application Header
+st.title("🇯🇵 景気指標チェックダッシュボード")
+st.markdown("日本の主要な景気指標（景気動向指数、鉱工業生産、失業率）を可視化し、景気の現状をチェックします。")
 
-    data = response.json()
+# --- Sidebar ---
+st.sidebar.header("設定")
 
-    # 統計データ部分を抽出
-    try:
-        values = data["GET_STATS_DATA"]["STATISTICAL_DATA"]["DATA_INF"]["VALUE"]
-    except KeyError:
-        st.error("データの形式が予期したものと異なります。")
-        return pd.DataFrame()
+# 1. Indicator Selection
+selected_indicator_names = st.sidebar.multiselect(
+    "表示する指標",
+    options=list(INDICATORS.keys()),
+    default=list(INDICATORS.keys())
+)
 
-    records = []
-    for v in values:
-        try:
-            # 必要なデータのみ抽出
-            # @cat02=08: 完全失業者（率）
-            # @cat03=0: 総数（男女計）
-            if v.get("@cat02") != "08" or v.get("@cat03") != "0":
-                continue
+# 2. Period Selection
+period_options = {
+    "直近1年": 1,
+    "直近3年": 3,
+    "直近5年": 5,
+    "直近10年": 10,
+    "全期間": 0
+}
+selected_period_label = st.sidebar.selectbox("表示期間", list(period_options.keys()), index=2) # Default 5 years
+selected_years = period_options[selected_period_label]
 
-            year_month = v["@time"]
-            # 年月のフォーマット変換
-            # API仕様: YYYY00MMMM (例: 2000000101 -> 2000年1月)
-            if len(year_month) == 10:
-                year = year_month[:4]
-                month = year_month[6:8]
-                year_month = f"{year}-{month}"
-            # 6桁（YYYYMM）の場合のフォールバック
-            elif len(year_month) == 6:
-                year_month = f"{year_month[:4]}-{year_month[4:]}"
-            else:
-                continue
-            
-            value = v["$"]
-            records.append((year_month, float(value)))
-        except:
+st.sidebar.markdown("---")
+st.sidebar.caption("Data Source: e-Stat API")
+
+# --- Main Content ---
+
+if not selected_indicator_names:
+    st.info("サイドバーから指標を選択してください。")
+else:
+    for name in selected_indicator_names:
+        conf = INDICATORS[name]
+        st.subheader(f"📊 {conf['name']}")
+        
+        # Fetch Data
+        with st.spinner(f"{name} のデータを取得中..."):
+            df = fetch_indicator_data(conf)
+        
+        if df.empty:
+            st.warning("データを取得できませんでした。APIキーの設定やネットワーク接続を確認してください。")
             continue
-    
-    df = pd.DataFrame(records, columns=["年月", "完全失業率（％）"])
-    # 年月を日付型に変換してインデックスに設定（グラフ描画のため）
-    df["年月"] = pd.to_datetime(df["年月"], format="%Y-%m")
-    df = df.set_index("年月")
-    return df
 
-df = fetch_data()
+        # Filter by Period
+        if selected_years > 0:
+            cutoff_date = pd.Timestamp.now() - pd.DateOffset(years=selected_years)
+            df_display = df[df.index >= cutoff_date]
+        else:
+            df_display = df
+            
+        if df_display.empty:
+            st.warning("選択された期間のデータがありません。")
+            continue
 
-if not df.empty:
-    st.subheader("推移グラフ")
-    st.line_chart(df)
+        # Analyze
+        analysis = analyze_indicator(df_display, conf["id"])
+        
+        # Display Metrics & Chart
+        col1, col2 = st.columns([1, 3])
+        
+        with col1:
+            st.markdown('<div class="metric-container">', unsafe_allow_html=True)
+            
+            # Direction / Latest Value
+            direction = analysis["direction"]
+            color = "black"
+            if analysis.get("is_positive") is True:
+                color = "green"
+                direction = f"↗ {direction}"
+            elif analysis.get("is_positive") is False:
+                color = "red"
+                direction = f"↘ {direction}"
+            
+            st.markdown(f'<div class="metric-label">最新値 ({df_display.index[-1].strftime("%Y年%m月")})</div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="metric-value">{analysis["latest_value"]:.1f}</div>', unsafe_allow_html=True)
+            
+            st.markdown(f'<div class="metric-label">トレンド判定</div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="metric-value" style="color: {color};">{direction}</div>', unsafe_allow_html=True)
+            
+            st.markdown(f'<div class="metric-comment">{analysis["comment"]}</div>', unsafe_allow_html=True)
+            st.markdown('</div>', unsafe_allow_html=True)
 
-    st.subheader("データ一覧")
-    st.dataframe(df.sort_index(ascending=False))
+        with col2:
+            st.line_chart(df_display)
+        
+        st.divider()
+
+# Footer
+st.markdown("""
+---
+<small>出典：政府統計の総合窓口(e-Stat)（<a href="https://www.e-stat.go.jp/" target="_blank" rel="noopener noreferrer">https://www.e-stat.go.jp/</a>）のAPI機能を使用していますが、内容を改変している場合があります。</small>
+""", unsafe_allow_html=True)
